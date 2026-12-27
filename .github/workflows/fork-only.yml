@@ -1,0 +1,90 @@
+name: fork-only pgvector
+on: push
+permissions:
+  contents: read
+jobs:
+  real:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e python/obyflow-python psycopg2-binary "psycopg[binary]"
+      - run: |
+          cat > /tmp/real.py <<'EOF'
+          import os, tempfile, psycopg, psycopg2, psycopg2.extras
+          from psycopg.rows import dict_row, namedtuple_row
+          from psycopg import sql as sql3
+          from psycopg2 import sql as sql2
+          from obyflow import SqliteStore, TraceContext, VectorDbInstrumentationContext, instrument_pgvector_cursor, set_trace_context
+          dsn = "host=localhost user=postgres password=test dbname=postgres"
+          set_trace_context(TraceContext(trace_id="t", request_id="r"))
+          store = SqliteStore(os.path.join(tempfile.mkdtemp(), "o.db"))
+          ctx = VectorDbInstrumentationContext(service="s", store=store)
+          seen = set()
+          def new():
+              events = [e for e in store.get_by_trace_id("t") if e.id not in seen]
+              seen.update(e.id for e in events)
+              events = [e.attributes for e in events]
+              return [(e["operation"], e["collection"], e["result_count"], e["similarity_scores"]) for e in events]
+          wrap = lambda c: instrument_pgvector_cursor(c, ctx)
+          Q = "SELECT id, embedding <-> '[0,0]' AS distance FROM docs ORDER BY distance"
+          want = [("query", "docs", 3, [1.0, 0.5, 0.25])]
+          with psycopg.connect(dsn, autocommit=True) as c:
+              c.execute("CREATE EXTENSION IF NOT EXISTS vector")
+              c.execute("CREATE TABLE docs (id int, embedding vector(2))")
+              cur = wrap(c.cursor())
+              cur.execute("INSERT INTO docs VALUES (1, %s::vector), (2, '[0,1]'), (3, '[0,3]')", ("[0,0]",))
+              print("3 insert", new())
+          c2 = psycopg2.connect(dsn)
+          c3 = psycopg.connect(dsn)
+          def check(label, make, query=Q):
+              reads = {
+                  "fetchall": lambda cur: cur.fetchall(),
+                  "fetchone": lambda cur: list(iter(cur.fetchone, None)),
+                  "fetchmany": lambda cur: [*cur.fetchmany(2), *cur.fetchmany(2), *cur.fetchmany(2)],
+                  "iterate": lambda cur: list(cur),
+              }
+              for name, read in reads.items():
+                  with wrap(make()) as cur:
+                      assert cur.execute(query) is cur
+                      rows = read(cur)
+                      assert len(rows) == 3, (label, name, rows)
+                      got = new()
+                      assert got == want, (label, name, got)
+                  assert new() == [], (label, name)
+              with wrap(make()) as cur:
+                  cur.execute(query)
+                  assert cur.fetchone() is not None
+                  cur.arraysize = 2
+                  assert cur.raw_cursor.arraysize == 2
+                  assert new() == [], label
+              got = new()
+              assert got == [("query", "docs", 1, [1.0])], (label, got)
+              print("ok", label)
+          check("psycopg2 tuples", c2.cursor)
+          check("psycopg2 RealDict", lambda: c2.cursor(cursor_factory=psycopg2.extras.RealDictCursor))
+          check("psycopg2 DictCursor", lambda: c2.cursor(cursor_factory=psycopg2.extras.DictCursor))
+          check("psycopg2 NamedTuple", lambda: c2.cursor(cursor_factory=psycopg2.extras.NamedTupleCursor))
+          check("psycopg2 named cursor", lambda: c2.cursor("n"))
+          check("psycopg2 Composed", c2.cursor, sql2.SQL(Q.replace("docs", "{}")).format(sql2.SQL("docs")))
+          check("psycopg2 bytes", c2.cursor, Q.encode())
+          check("psycopg3 tuples", c3.cursor)
+          check("psycopg3 dict_row", lambda: c3.cursor(row_factory=dict_row))
+          check("psycopg3 namedtuple_row", lambda: c3.cursor(row_factory=namedtuple_row))
+          check("psycopg3 server cursor", lambda: c3.cursor("n"))
+          check("psycopg3 Composed", c3.cursor, sql3.SQL(Q.replace("docs", "{}")).format(sql3.SQL("docs")))
+          cur = wrap(c2.cursor())
+          rows = psycopg2.extras.execute_values(cur, "INSERT INTO docs VALUES %s RETURNING id, embedding <-> '[0,0]' AS distance", [(4, "[0,1]")], fetch=True)
+          print("execute_values", rows, new())
+          print(repr(sql2.Identifier("docs").as_string(cur.raw_cursor)))
+          EOF
+          python /tmp/real.py
